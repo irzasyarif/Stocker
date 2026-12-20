@@ -77,29 +77,48 @@ def build_stock_query(code: str) -> str:
 
 
 def fetch_tweets_for_stock(code: str, query_type: str, since_time: str | None, until_time: str | None, cursor: str | None) -> dict:
-    api_key = get_twitter_api_key()
+    search_key = os.getenv("STOCK_BLIPBIRD_API_KEY", "").strip()
+    api_key = search_key or get_twitter_api_key()
     if not api_key:
-        return {"error": "Server missing TWITTERAPI_KEY: set env var or create .twitter_api_key (gitignored) in the project root."}, 500
+        return {"error": "Configure STOCK_BLIPBIRD_API_KEY or a legacy .twitter_api_key file."}, 500
 
     params: dict[str, str] = {
         "query": build_stock_query(code),
         "queryType": query_type,
     }
-    if since_time:
-        params["since_time"] = since_time
-    if until_time:
-        params["until_time"] = until_time
+    url = TWITTER_API_URL
+    if search_key:
+        url = "https://api.blipbird.com/twitter/tweet/advanced_search"
+    for name, value in (("since_time", since_time), ("until_time", until_time)):
+        if not value:
+            continue
+        if search_key:
+            # The compatible endpoint reads time operators from the query itself.
+            if not (value.isascii() and value.isdigit()):
+                return {"error": f"{name} must be Unix seconds"}, 400
+            params["query"] += f" {name}:{value}"
+        else:
+            params[name] = value
     if cursor:
         params["cursor"] = cursor
 
     response = requests.get(
-        TWITTER_API_URL,
+        url,
+        allow_redirects=False,
         params=params,
         headers={"X-API-Key": api_key, "Accept": "application/json"},
         timeout=20,
     )
-    response.raise_for_status()
-    return response.json(), 200
+    if response.status_code == 410:
+        return {"error": "The configured stock search service was discontinued."}, 410
+    if response.status_code != 200:
+        status = response.status_code if response.status_code >= 400 else 502
+        return {"error": "Stock search failed."}, status
+    payload = response.json()
+    if (not isinstance(payload, dict) or payload.get("status") == "error"
+            or not isinstance(payload.get("tweets"), list)):
+        return {"error": "Invalid stock search response."}, 502
+    return payload, 200
 
 
 def analyze_sentiment(text: str) -> dict:
@@ -157,15 +176,8 @@ def get_stock_sentiment():
         response_payload["sentimentSummary"] = summary
         response_payload["sentimentModel"] = "cardiffnlp/twitter-roberta-base-sentiment-latest"
         return jsonify(response_payload)
-    except requests.RequestException as exc:
-        response = getattr(exc, "response", None)
-        if response is not None:
-            try:
-                error_body = response.json()
-            except Exception:
-                error_body = response.text
-            return jsonify({"error": error_body}), response.status_code
-        return jsonify({"error": str(exc)}), 500
+    except requests.RequestException:
+        return jsonify({"error": "Stock search failed."}), 502
 
 
 @app.post("/api/advice")

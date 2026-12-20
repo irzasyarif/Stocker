@@ -24,19 +24,32 @@ router.get('/stock', async (req, res) => {
       queryParts.push(ticker);
     }
 
-    const query = queryParts.join(' OR ');
-
+    const searchKey = process.env.STOCK_BLIPBIRD_API_KEY?.trim();
+    const origin = searchKey ? 'https://api.blipbird.com' : 'https://api.twitterapi.io';
+    let query = queryParts.join(' OR ');
     const params = new URLSearchParams();
+    if (searchKey && (since_time || until_time) && queryParts.length > 1) {
+      query = `(${query})`;
+    }
+    for (const [name, value] of Object.entries({ since_time, until_time })) {
+      if (!value) continue;
+      if (searchKey) {
+        if (typeof value !== 'string' || !/^\d+$/.test(value)) {
+          return res.status(400).json({ error: `${name} must be Unix seconds` });
+        }
+        query += ` ${name}:${value}`;
+      } else {
+        params.append(name, value);
+      }
+    }
     params.append('query', query);
     params.append('queryType', queryType);
-    if (since_time) params.append('since_time', since_time);
-    if (until_time) params.append('until_time', until_time);
     if (cursor) params.append('cursor', cursor);
 
-    const url = `https://api.twitterapi.io/twitter/tweet/advanced_search?${params.toString()}`;
+    const url = `${origin}/twitter/tweet/advanced_search?${params.toString()}`;
 
     // prefer environment variable, but fallback to a gitignored file at project root: .twitter_api_key
-    let apiKey = process.env.TWITTERAPI_KEY;
+    let apiKey = searchKey || process.env.TWITTERAPI_KEY;
     if (!apiKey) {
       try {
         const keyFile = path.resolve(__dirname, '..', '.twitter_api_key');
@@ -54,10 +67,14 @@ router.get('/stock', async (req, res) => {
         'X-API-Key': apiKey,
         'Accept': 'application/json'
       },
+      maxRedirects: 0,
       timeout: 15000
     });
 
-    const tweets = Array.isArray(resp.data?.tweets) ? resp.data.tweets : [];
+    if (resp.data?.status === 'error' || !Array.isArray(resp.data?.tweets)) {
+      return res.status(502).json({ error: 'Invalid stock search response.' });
+    }
+    const tweets = resp.data.tweets;
     const analyzedSentiments = await analyzeTexts(tweets.map((tweet) => tweet?.text || ''));
 
     const tweetsWithSentiment = tweets.map((tweet, index) => ({
@@ -84,10 +101,14 @@ router.get('/stock', async (req, res) => {
       sentimentModel: 'cardiffnlp/twitter-roberta-base-sentiment-latest',
     });
   } catch (err) {
-    if (err.response) {
-      return res.status(err.response.status).json({ error: err.response.data || err.response.statusText });
+    if (err.response?.status === 410) {
+      return res.status(410).json({ error: 'The configured stock search service was discontinued.' });
     }
-    return res.status(500).json({ error: err.message });
+    const status = err.response?.status;
+    if (axios.isAxiosError(err) || status) {
+      return res.status(status >= 400 ? status : 502).json({ error: 'Stock search failed.' });
+    }
+    return res.status(500).json({ error: 'Sentiment analysis failed.' });
   }
 });
 
